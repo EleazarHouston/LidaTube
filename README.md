@@ -272,6 +272,10 @@ RELEASE_VERSION=dev python LidaTube.py
 
 This serves the UI on port 5000 and creates `config/` and `downloads/` in the working directory. In the container, Gunicorn serves `src.LidaTube:app` with the single gevent-websocket worker from `gunicorn_config.py`.
 
+### Staying current
+
+A scheduled workflow (`autoupdate-yt-dlp.yml`) pins the newest yt-dlp and builds an image when it changes. It also merges TheWicklowWolf/LidaTube's own yt-dlp bumps without changing any file, so the fork does not fall behind. Any other upstream change fails the run, to be reviewed and merged by hand.
+
 ### Project layout
 
 | Module | Responsibility |

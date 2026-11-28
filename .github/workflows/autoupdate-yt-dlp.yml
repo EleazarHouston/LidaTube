@@ -3,7 +3,8 @@ name: autoupdate-yt-dlp
 on:
   workflow_dispatch:
   schedule:
-    - cron: "0 23 * * *"
+    # Twice a day, so an upstream bump made after the evening run is merged by noon.
+    - cron: "0 11,23 * * *"
 
 permissions:
   actions: write
@@ -21,6 +22,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # merging upstream needs the shared history
 
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -76,19 +79,38 @@ jobs:
               raise SystemExit(f"Expected to update one yt-dlp pin, updated {replacements}")
           requirements.write_bytes(updated)
 
-      - name: Commit and push the updated pin
+      - name: Set the commit author
+        run: |
+          git config user.email "yt-dlp@autoupdate"
+          git config user.name "yt-dlp-autoupdate"
+
+      - name: Commit the updated pin
         if: steps.version.outputs.update_required == 'true'
         env:
           LATEST_VERSION: ${{ steps.version.outputs.latest }}
         run: |
-          git config user.email "yt-dlp@autoupdate"
-          git config user.name "yt-dlp-autoupdate"
           git add requirements.txt
           git commit -m "Update yt-dlp version to ${LATEST_VERSION}"
-          git push
+
+      - name: Merge upstream's yt-dlp bumps
+        id: upstream
+        run: |
+          git fetch --no-tags https://github.com/TheWicklowWolf/LidaTube.git main
+          python .github/scripts/sync_upstream.py FETCH_HEAD
+
+      - name: Push
+        if: steps.version.outputs.update_required == 'true' || steps.upstream.outputs.result == 'merged'
+        run: git push
 
       - name: Trigger image build
         if: steps.version.outputs.update_required == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run main.yml --ref main
+
+      # Fails the run so that GitHub sends a notification; the pin update above still happens.
+      - name: Report upstream changes that need review
+        if: steps.upstream.outputs.result == 'needs_review'
+        run: |
+          echo "::error::TheWicklowWolf/LidaTube has changes beyond a yt-dlp bump. Review and merge them by hand."
+          exit 1
