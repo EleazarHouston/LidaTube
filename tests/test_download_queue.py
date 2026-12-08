@@ -759,7 +759,7 @@ def test_verified_download_is_imported(monkeypatch):
     assert path == "/downloads/Artist/Album (2024)/Artist - Album - 01 - Track 1.mp3"
     assert track is album["missing_tracks"][0] and checked_album is album
     # Only files verified in this run cross into Lidarr, never leftovers in the same folder.
-    queue.lidarr_client.import_album.assert_called_once_with(album, only_files=["Artist - Album - 01 - Track 1.mp3"])
+    queue.lidarr_client.import_album.assert_called_once_with(album, {"Artist - Album - 01 - Track 1.mp3": 1})
     assert album["status"] == "Download Complete"
 
 
@@ -840,7 +840,7 @@ def test_existing_file_is_verified_too_and_imported_with_the_new_one(monkeypatch
     assert [c[0][0] for c in queue.gate.check.call_args_list] == [existing, "/downloads/Artist/Album (2024)/Artist - Album - 02 - Track 2.mp3"]
     assert queue.downloader.download.call_count == 1
     queue.lidarr_client.import_album.assert_called_once_with(
-        album, only_files=["Artist - Album - 01 - Track 1.mp3", "Artist - Album - 02 - Track 2.mp3"])
+        album, {"Artist - Album - 01 - Track 1.mp3": 1, "Artist - Album - 02 - Track 2.mp3": 2})
 
 
 def test_existing_file_that_fails_verification_is_replaced(monkeypatch):
@@ -858,14 +858,14 @@ def test_existing_file_that_fails_verification_is_replaced(monkeypatch):
     queue.searcher.find_links.side_effect = search_again
     queue.download_album(album)
     assert queue.downloader.download.call_args[0][0] == "https://example.com/1-better"
-    queue.lidarr_client.import_album.assert_called_once_with(album, only_files=["Artist - Album - 01 - Track 1 (better).mp3"])
+    queue.lidarr_client.import_album.assert_called_once_with(album, {"Artist - Album - 01 - Track 1 (better).mp3": 1})
 
 
 def test_held_file_is_left_out_of_the_album_import(monkeypatch):
     queue = _gated_queue(monkeypatch, ["held", "accepted"])
     album = _make_req_album([_make_track(1), _make_track(2)])
     queue.download_album(album)
-    queue.lidarr_client.import_album.assert_called_once_with(album, only_files=["Artist - Album - 02 - Track 2.mp3"])
+    queue.lidarr_client.import_album.assert_called_once_with(album, {"Artist - Album - 02 - Track 2.mp3": 2})
 
 
 def test_files_already_staged_are_imported_when_their_album_comes_round_again(monkeypatch):
@@ -878,7 +878,7 @@ def test_files_already_staged_are_imported_when_their_album_comes_round_again(mo
     album = _make_req_album([_make_track(1), _make_track(2)])
     queue.download_album(album)
     queue.downloader.download.assert_not_called()
-    queue.lidarr_client.import_album.assert_called_once_with(album)
+    queue.lidarr_client.import_album.assert_called_once_with(album, {"Artist - Album - 01 - Track 1.mp3": 1, "Artist - Album - 02 - Track 2.mp3": 2})
 
 
 def test_staged_files_are_verified_before_their_import_is_retried(monkeypatch):
@@ -886,7 +886,7 @@ def test_staged_files_are_verified_before_their_import_is_retried(monkeypatch):
     monkeypatch.setattr(download_queue.os.path, "exists", lambda _: True)
     album = _make_req_album([_make_track(1), _make_track(2)])
     queue.download_album(album)
-    queue.lidarr_client.import_album.assert_called_once_with(album, only_files=["Artist - Album - 01 - Track 1.mp3"])
+    queue.lidarr_client.import_album.assert_called_once_with(album, {"Artist - Album - 01 - Track 1.mp3": 1})
 
 
 
@@ -952,3 +952,13 @@ def test_the_queue_view_keeps_a_window_of_recent_albums(tmp_path, monkeypatch):
     queue.run(session_id)
     assert max(sizes) <= 3
     assert [item["album_name"] for item in queue.items] == ["Album 4", "Album 5", "Album 6"]
+
+
+def test_a_file_name_shared_by_two_tracks_belongs_to_neither(monkeypatch):
+    queue = _gated_queue(monkeypatch, ["accepted", "accepted"])
+    first, second = _make_track(1), _make_track(2)
+    second.update(absolute_track_number=1, title_of_link="Track 1")
+    album = _make_req_album([first, second])
+    queue.download_album(album)
+    queue.lidarr_client.import_album.assert_called_once_with(album, {"Artist - Album - 01 - Track 1.mp3": None})
+

@@ -54,7 +54,7 @@ There are two ways to use that folder.
 * `lidarr_download_path` to the path at which **Lidarr** sees that folder,
 * `attempt_lidarr_import` to `True`.
 
-After each album, LidaTube asks Lidarr to scan `<lidarr_download_path>/<artist folder>/<album folder>` and import what it recognises (a ManualImport "move", the same flow Lidarr's own UI uses). Lidarr then moves the files into the library and applies your naming scheme. For example, if Lidarr mounts `/data/downloads` as `/downloads`:
+After each album, LidaTube asks Lidarr to scan `<lidarr_download_path>/<artist folder>/<album folder>` and import what it recognises (a ManualImport "move", the same flow Lidarr's own UI uses). Because a ManualImport replaces whatever file a track already has, LidaTube imports a file only if Lidarr maps it to the track it was downloaded for and that track still has no file (Lidarr's rejections about the album as a whole, such as missing tracks or match distance, are ignored); other files are logged and left in staging. A queued album's track list is also checked against Lidarr again before it is searched, so tracks that have gained files since are not downloaded. Lidarr then moves the files into the library and applies your naming scheme. For example, if Lidarr mounts `/data/downloads` as `/downloads`:
 
 ```yaml
 services:

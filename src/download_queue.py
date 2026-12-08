@@ -505,7 +505,8 @@ class DownloadQueue:
             album_name = req_album["album_name"]
             folder_with_year = req_album["album_folder"]
             grabbed_count = existing_count = error_count = held_count = 0
-            verified_files = []
+            # Which track each file to be imported was downloaded for.
+            downloaded = {}
             song_links = [x for x in req_album["missing_tracks"] if x["link"] != ""]
             total_req = len(song_links)
             self.logger.warning(f"Valid link count of {total_req} for: {artist_str} - {album_name}")
@@ -517,9 +518,13 @@ class DownloadQueue:
                 if self.stop_event.is_set():
                     break
 
-                outcome, verified_file = self._download_song(song, req_album, artist_str, album_name, folder_with_year)
-                if verified_file:
-                    verified_files.append(verified_file)
+                outcome, file_to_import = self._download_song(song, req_album, artist_str, album_name, folder_with_year)
+                if file_to_import:
+                    # Two tracks sharing a file name share one file: it cannot be said to be either's.
+                    track_id = song.get("track_id")
+                    shared = downloaded.setdefault(file_to_import, track_id) != track_id
+                    if shared:
+                        downloaded[file_to_import] = None
                 if outcome == "grabbed":
                     grabbed_count += 1
                 elif outcome == "existing":
@@ -542,12 +547,8 @@ class DownloadQueue:
                 self.emit_update()
 
             # Files already staged count too: their earlier import may never have landed.
-            if self.config.attempt_lidarr_import and grabbed_count + existing_count > 0 and not self.stop_event.is_set():
-                if self.gate is not None and self.gate.enabled:
-                    if verified_files:
-                        self.lidarr_client.import_album(req_album, only_files=verified_files)
-                else:
-                    self.lidarr_client.import_album(req_album)
+            if self.config.attempt_lidarr_import and downloaded and not self.stop_event.is_set():
+                self.lidarr_client.import_album(req_album, downloaded)
 
             if self.stop_event.is_set():
                 req_album["status"] = "Download Stopped"
@@ -577,7 +578,7 @@ class DownloadQueue:
             self.emit_update()
 
     def _download_song(self, song, req_album, artist_str, album_name, folder_with_year):
-        """Download one track. Returns (outcome, verified file name or None).
+        """Download one track. Returns (outcome, name of the file to import or None).
 
         outcome is "grabbed", "existing", "held" for verification, "rejected" or "error". With
         verification on, a file already at the track's path is checked like a fresh download,
@@ -593,12 +594,13 @@ class DownloadQueue:
             file_name = os.path.join(artist_str, folder_with_year, f"{artist_str} - {album_name} - {track_number} - {title_str}")
             full_file_path_with_ext = os.path.join(self.config.download_folder, f"{file_name}.{self.config.preferred_codec}")
 
+            base_name = os.path.basename(full_file_path_with_ext)
             existed = os.path.exists(full_file_path_with_ext)
             if existed:
                 self.logger.warning(f"File Already Exists: {artist_str} - {title_str}")
                 self._record_download(song, True)
                 if not verifying:
-                    return "existing", None
+                    return "existing", base_name
             else:
                 self.logger.warning(f"Starting Download of: {title}")
                 on_failure = functools.partial(self._reject_unplayable, song)
@@ -610,11 +612,11 @@ class DownloadQueue:
                 self._record_download(song, True)
                 _general.add_metadata(self.logger, song, req_album, full_file_path_with_ext)
                 if not verifying:
-                    return "grabbed", None
+                    return "grabbed", base_name
 
             verdict = self.gate.check(full_file_path_with_ext, song, req_album)
             if verdict == "accepted":
-                return ("existing" if existed else "grabbed"), os.path.basename(full_file_path_with_ext)
+                return ("existing" if existed else "grabbed"), base_name
             if verdict == "held":
                 return "held", None
             if attempt == attempts or self.stop_event.is_set() or not self._search_track_again(song, req_album):

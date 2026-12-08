@@ -182,26 +182,137 @@ _ALBUM = {
     "artist_path": "/music/Artist/",
     "album_folder": "Album (2024)",
     "album_full_path": "/music/Artist/Album (2024)",
+    "album_id": 10,
 }
+
+
+_FOLDER = "/music/Artist/Album (2024)"
+
+
+def _scanned(name="track.mp3", track_id=42, **over):
+    return _candidate(**dict({"path": f"{_FOLDER}/{name}", "tracks": [{"id": track_id}], "rejections": []}, **over))
+
+
+def _lidarr_track(track_id=42, **over):
+    return dict({"id": track_id, "hasFile": False, "trackFileId": 0}, **over)
+
+
+def _import(client, candidates, tracks, downloaded):
+    """Run import_album against a fake Lidarr; returns the file entries posted to ManualImport."""
+    def get(url, **kwargs):
+        return FakeResponse(200, candidates if url.endswith("manualimport") else tracks)
+
+    with patch.object(client.session, "get", side_effect=get), \
+            patch.object(client.session, "post", return_value=FakeResponse(201, {})) as post:
+        client.import_album(dict(_ALBUM), downloaded)
+    return post.call_args[1]["json"]["files"] if post.called else []
+
+
+def _warnings(client):
+    return " | ".join(str(call.args[0]) for call in client.logger.warning.call_args_list)
 
 
 @pytest.mark.parametrize("download_path, scanned_folder", [
     ("/staging", "/staging/Artist/Album (2024)"),
     ("", "/music/Artist/Album (2024)"),
 ])
-def test_import_album_imports_the_staging_or_in_place_folder(client, download_path, scanned_folder):
+def test_import_album_scans_the_staging_or_in_place_folder(client, download_path, scanned_folder):
     client.config.lidarr_download_path = download_path
-    scan = FakeResponse(200, [{"path": "x"}])
-    command = FakeResponse(201, {})
-    scan.close, command.close = Mock(), Mock()
-    with patch.object(client, "scan_import_candidates", return_value=scan) as scan_mock, \
-            patch.object(client, "import_candidates", return_value=(command, 1)) as import_mock:
-        client.import_album(dict(_ALBUM))
-
+    scan = FakeResponse(200, [])
+    scan.close = Mock()
+    with patch.object(client, "scan_import_candidates", return_value=scan) as scan_mock:
+        client.import_album(dict(_ALBUM), {"track.mp3": 42})
     scan_mock.assert_called_once_with(scanned_folder)
-    import_mock.assert_called_once_with([{"path": "x"}], import_mode="move")
     scan.close.assert_called_once_with()
-    command.close.assert_called_once_with()
+
+
+def test_import_album_imports_a_file_for_a_track_without_a_file(client):
+    files = _import(client, [_scanned()], [_lidarr_track()], {"track.mp3": 42})
+    assert [f["trackIds"] for f in files] == [[42]]
+
+
+@pytest.mark.parametrize("state", [{"hasFile": True}, {"trackFileId": 7}])
+def test_import_album_never_imports_over_a_track_that_has_a_file(client, state):
+    assert _import(client, [_scanned()], [_lidarr_track(**state)], {"track.mp3": 42}) == []
+    assert "track.mp3" in _warnings(client) and "already has a file" in _warnings(client)
+
+
+def _rejected(*reasons):
+    return _scanned(rejections=[{"reason": reason, "type": "permanent"} for reason in reasons])
+
+
+@pytest.mark.parametrize("reason", [
+    "Album match is not close enough: 62.1 % vs 80 % [year, country, tracks, missing tracks]",
+    "Has missing tracks",
+    "Has fewer tracks than existing release",
+    "Not an upgrade for existing album file(s)",
+])
+def test_import_album_ignores_rejections_about_the_album_as_a_whole(client, reason):
+    # LidaTube only fetches missing tracks, so Lidarr says this of nearly everything it downloads.
+    files = _import(client, [_rejected(reason)], [_lidarr_track()], {"track.mp3": 42})
+    assert [f["trackIds"] for f in files] == [[42]]
+    assert reason in str(client.logger.debug.call_args_list)
+
+
+@pytest.mark.parametrize("reason", ["Not an upgrade for existing track file(s)", "Track already has a file"])
+def test_import_album_heeds_a_rejection_about_the_tracks_own_file(client, reason):
+    candidate = _rejected("Has missing tracks", reason)
+    assert _import(client, [candidate], [_lidarr_track()], {"track.mp3": 42}) == []
+    assert reason in _warnings(client)
+
+
+@pytest.mark.parametrize("candidate_track, state", [(42, {"hasFile": True}), (43, {})])
+def test_ignoring_rejections_does_not_loosen_the_track_checks(client, candidate_track, state):
+    candidate = _rejected("Has missing tracks")
+    candidate["tracks"] = [{"id": candidate_track}]
+    tracks = [_lidarr_track(42, **state), _lidarr_track(43)]
+    assert _import(client, [candidate], tracks, {"track.mp3": 42}) == []
+
+
+def test_import_album_skips_a_file_lidarr_maps_to_a_different_track(client):
+    tracks = [_lidarr_track(42), _lidarr_track(43)]
+    assert _import(client, [_scanned(track_id=43)], tracks, {"track.mp3": 42}) == []
+    assert "downloaded for track 42" in _warnings(client)
+
+
+def test_import_album_skips_a_file_spanning_more_than_its_own_track(client):
+    candidate = _scanned(tracks=[{"id": 42}, {"id": 43}])
+    assert _import(client, [candidate], [_lidarr_track(42), _lidarr_track(43)], {"track.mp3": 42}) == []
+
+
+@pytest.mark.parametrize("downloaded, said", [
+    ({"other.mp3": 42}, "not among the files downloaded for this import"),
+    ({"track.mp3": None}, "more than one track"),
+])
+def test_import_album_skips_files_whose_downloaded_track_is_unknown(client, downloaded, said):
+    assert _import(client, [_scanned()], [_lidarr_track()], downloaded) == []
+    assert "track.mp3" in _warnings(client) and said in _warnings(client)
+
+
+def test_import_album_skips_a_track_or_album_that_is_not_this_one(client):
+    assert _import(client, [_scanned()], [_lidarr_track(99)], {"track.mp3": 42}) == []
+    assert _import(client, [_scanned(album={"id": 11})], [_lidarr_track()], {"track.mp3": 42}) == []
+
+
+def test_import_album_imports_the_good_files_and_leaves_the_rest(client):
+    candidates = [_scanned("a.mp3", 42), _scanned("b.mp3", 43)]
+    tracks = [_lidarr_track(42, hasFile=True), _lidarr_track(43)]
+    files = _import(client, candidates, tracks, {"a.mp3": 42, "b.mp3": 43})
+    assert [f["trackIds"] for f in files] == [[43]]
+
+
+@pytest.mark.parametrize("failure", [FakeResponse(500, None), ConnectionError("down")])
+def test_import_album_imports_nothing_when_the_tracks_cannot_be_read(client, failure):
+    def get(url, **kwargs):
+        if url.endswith("manualimport"):
+            return FakeResponse(200, [_scanned()])
+        if isinstance(failure, Exception):
+            raise failure
+        return failure
+
+    with patch.object(client.session, "get", side_effect=get), patch.object(client.session, "post") as post:
+        client.import_album(dict(_ALBUM), {"track.mp3": 42})
+    post.assert_not_called()
 
 
 def test_import_album_does_not_import_when_the_folder_scan_fails(client):
@@ -209,7 +320,7 @@ def test_import_album_does_not_import_when_the_folder_scan_fails(client):
     scan.close = Mock()
     with patch.object(client, "scan_import_candidates", return_value=scan), \
             patch.object(client, "import_candidates") as import_mock:
-        client.import_album(dict(_ALBUM))
+        client.import_album(dict(_ALBUM), {"track.mp3": 42})
 
     import_mock.assert_not_called()
     scan.close.assert_called_once_with()
@@ -217,7 +328,7 @@ def test_import_album_does_not_import_when_the_folder_scan_fails(client):
 
 def test_import_album_logs_instead_of_raising_on_lidarr_errors(client):
     with patch.object(client, "scan_import_candidates", side_effect=ConnectionError("down")):
-        client.import_album(dict(_ALBUM))
+        client.import_album(dict(_ALBUM), {"track.mp3": 42})
     client.logger.error.assert_called_once()
 
 
@@ -285,21 +396,3 @@ def test_get_recording_id_is_none_when_lidarr_cannot_say(client, response):
         assert client.get_recording_id(7) is None
     with patch.object(client.session, "get", side_effect=ConnectionError("down")):
         assert client.get_recording_id(7) is None
-
-
-def test_import_album_imports_only_the_named_files_when_asked(client):
-    client.config.lidarr_download_path = "/staging"
-    scanned = [{"path": "/staging/Artist/Album (2024)/Artist - Album - 01 - Verified.mp3"},
-               {"path": "/staging/Artist/Album (2024)/Artist - Album - 02 - Unverified leftover.mp3"}]
-    with patch.object(client, "scan_import_candidates", return_value=FakeResponse(200, scanned)), \
-            patch.object(client, "import_candidates", return_value=(FakeResponse(201, {}), 1)) as import_mock:
-        client.import_album(dict(_ALBUM), only_files=["Artist - Album - 01 - Verified.mp3"])
-    import_mock.assert_called_once_with([scanned[0]], import_mode="move")
-
-
-def test_import_album_with_no_named_file_in_the_folder_imports_nothing(client):
-    scanned = [{"path": "/music/Artist/Album (2024)/leftover.mp3"}]
-    with patch.object(client, "scan_import_candidates", return_value=FakeResponse(200, scanned)), \
-            patch.object(client, "import_candidates") as import_mock:
-        client.import_album(dict(_ALBUM), only_files=["missing.mp3"])
-    import_mock.assert_not_called()
