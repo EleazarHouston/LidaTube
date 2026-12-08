@@ -1,6 +1,7 @@
 import json
 import threading
 import time
+from collections import defaultdict
 from unittest.mock import Mock
 
 import pytest
@@ -32,11 +33,14 @@ def build_queue(yield_to_event_loop=None):
     scanner = Mock()
     scanner.items = []
     scanner.status = "idle"
-    return DownloadQueue(
+    queue = DownloadQueue(
         config, store, scanner, searcher=Mock(), downloader=Mock(), lidarr_client=Mock(),
         stop_event=threading.Event(), emit=Mock(), logger=Mock(),
         yield_to_event_loop=yield_to_event_loop or Mock(),
     )
+    # No track of any album has gained a file since it was queued.
+    queue.lidarr_client.track_file_states.return_value = defaultdict(bool, {n: False for n in range(1, 10)})
+    return queue
 
 
 def test_streaming_mode_persists_scan_ready_album(monkeypatch):
@@ -961,4 +965,64 @@ def test_a_file_name_shared_by_two_tracks_belongs_to_neither(monkeypatch):
     album = _make_req_album([first, second])
     queue.download_album(album)
     queue.lidarr_client.import_album.assert_called_once_with(album, {"Artist - Album - 01 - Track 1.mp3": None})
+
+
+def _stale_queue(monkeypatch, states):
+    """A queue about to run an album stored with scan_ready true; returns it and what gets searched."""
+    queue = build_queue()
+    monkeypatch.setattr(download_queue.os.path, "exists", lambda _: False)
+    monkeypatch.setattr(download_queue._general, "add_metadata", Mock())
+    queue.lidarr_client.track_file_states.return_value = states
+    searched = []
+    queue.searcher.find_links.side_effect = lambda album, session_id=None: searched.append(
+        [t["track_id"] for t in album["missing_tracks"]])
+    queue.downloader.download.return_value = True
+    album = dict(_make_req_album([_make_track(1), _make_track(2), _make_track(3)]),
+                 album_id=10, track_count=12, scan_ready=True)
+    return queue, album, searched
+
+
+def test_a_stale_queued_album_fetches_only_tracks_that_still_have_no_file(monkeypatch):
+    # Track 1 gained a file since queuing, track 3 left the release, and track 4 was never asked for.
+    queue, album, searched = _stale_queue(monkeypatch, {1: True, 2: False, 4: False})
+
+    queue.download_album(album)
+
+    queue.lidarr_client.track_file_states.assert_called_once_with(10)
+    assert searched == [[2]]
+    assert [c[0][0] for c in queue.downloader.download.call_args_list] == ["https://example.com/2"]
+    assert (album["missing_count"], album["track_count"]) == (1, 12)
+
+
+def test_a_stale_queued_album_with_nothing_still_missing_is_neither_searched_nor_downloaded(monkeypatch):
+    queue, album, searched = _stale_queue(monkeypatch, {1: True, 2: True, 3: True})
+
+    queue._process_item(5, album)
+
+    assert searched == []
+    queue.downloader.download.assert_not_called()
+    assert album["status"] == "Nothing Missing"
+    queue.store.mark_queue_item.assert_called_once_with(5, "done")
+
+
+def test_a_queued_album_waits_when_lidarr_cannot_say_what_is_still_missing(monkeypatch):
+    queue, album, searched = _stale_queue(monkeypatch, None)
+
+    queue.download_album(album)
+
+    assert searched == []
+    queue.downloader.download.assert_not_called()
+    assert album["status"] == "Refresh data unavailable"
+    assert len(album["missing_tracks"]) == 3
+
+
+def test_an_album_scanned_just_now_is_not_read_again(monkeypatch):
+    queue, album, searched = _stale_queue(monkeypatch, None)
+    album["scan_ready"] = False
+    queue.scanner.scan_album_tracks.side_effect = lambda req_album, notify=True: req_album.update(scan_ready=True)
+
+    queue.download_album(album)
+
+    queue.lidarr_client.track_file_states.assert_not_called()
+    assert searched == [[1, 2, 3]]
 

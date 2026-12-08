@@ -59,7 +59,10 @@ def queue(tmp_path, monkeypatch):
     store = Store(tmp_path / "lidatube.db")
     scanner = Mock()
     scanner.items = []
-    queue = DownloadQueue(config, store, scanner, FakeSearcher(store), Mock(), Mock(), threading.Event(), Mock(), Mock())
+    client = Mock()
+    # No queued track has gained a file since.
+    client.track_file_states.side_effect = lambda album_id: dict.fromkeys(range(1, 10), False)
+    queue = DownloadQueue(config, store, scanner, FakeSearcher(store), Mock(), client, threading.Event(), Mock(), Mock())
     monkeypatch.setattr(download_queue._general, "add_metadata", Mock())
     yield queue
     store.close()

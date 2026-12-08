@@ -467,6 +467,26 @@ class DownloadQueue:
             self.current_session_id, len(req_album.get("missing_tracks", []))
         )
 
+    def _drop_filled_tracks(self, req_album):
+        """Narrow a stored track list to those that still have no file; False when Lidarr cannot say.
+
+        A queued album can wait for days, and its tracks may have gained files since. It is only
+        ever narrowed: a retry or requeue limited to some tracks stays limited to them.
+        """
+        states = self.lidarr_client.track_file_states(req_album.get("album_id"))
+        if states is None:
+            return False
+        stored = req_album["missing_tracks"]
+        kept = [track for track in stored if states.get(track.get("track_id")) is False]
+        if len(kept) < len(stored):
+            self.logger.warning(
+                f'{req_album["artist"]} - {req_album["album_name"]}: dropping {len(stored) - len(kept)} queued '
+                "track(s) that Lidarr no longer lists as missing"
+            )
+            req_album["missing_tracks"] = kept
+            req_album["missing_count"] = len(kept)
+        return True
+
     def _wait_for_album_scan_data(self, req_album):
         if req_album.get("scan_ready", True):
             return True
@@ -491,8 +511,13 @@ class DownloadQueue:
 
     def download_album(self, req_album):
         try:
-            if not self._wait_for_album_scan_data(req_album):
+            # A list read by an earlier run is stale; one still to be scanned is read fresh below.
+            stored_list = req_album.get("scan_ready", True)
+            if not self._wait_for_album_scan_data(req_album) or (stored_list and not self._drop_filled_tracks(req_album)):
                 req_album["status"] = "Download Stopped" if self.stop_event.is_set() else "Refresh data unavailable"
+                return
+            if stored_list and not req_album["missing_tracks"]:
+                req_album["status"] = "Nothing Missing"
                 return
 
             self.searcher.find_links(req_album, self.current_session_id)
